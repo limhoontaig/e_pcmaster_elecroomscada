@@ -26,6 +26,11 @@ COMMAND_MAP = {
     117: "급기휀(SF) 수동 기동 스위치"
 }
 
+# 온도 7개 항목 연속 동일 감지 기준 횟수(약 1분 간격 저장 기준 10회 = 약 10분)
+TEMP_STUCK_THRESHOLD = 10
+TEMP_INDICES = [0, 1, 2, 3, 26, 37, 48]
+
+
 def safe_modbus_call(func, address, count=None, value=None, values=None, slave_id=1):
     for key in ["slave", "unit", "slave_id", "device_id"]:
         kwargs = {key: slave_id}
@@ -41,13 +46,40 @@ def safe_modbus_call(func, address, count=None, value=None, values=None, slave_i
             raise e
     return None
 
+
 def to_32bit(regs, idx):
     packed = struct.pack('>HH', regs[idx+1], regs[idx])
     return struct.unpack('>f', packed)[0]
 
+
 def to_64bit(regs, idx):
     packed = struct.pack('>HHHH', regs[idx+3], regs[idx+2], regs[idx+1], regs[idx])
     return struct.unpack('>d', packed)[0]
+
+
+def to_int16(val):
+    """16비트 unsigned 정수를 부호 있는 signed int16(-32768 ~ 32767)으로 변환"""
+    val = int(val) & 0xFFFF
+    return val - 0x10000 if val >= 0x8000 else val
+
+
+def log_worker_warn(msg):
+    """콘솔 및 이벤트 로그에 경고 기록"""
+    ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    line = f"[{ts}] ⚠️ {msg}"
+    print(line, flush=True)
+    try:
+        ev_id = db_manager.log_event_start("WARN", "PLC_COMM", msg, operator="SYSTEM")
+        if ev_id:
+            db_manager.log_event_end(ev_id, "WARN")
+    except Exception:
+        pass
+
+
+def extract_temp_tuple(values):
+    """수집데이터에서 7개 온도 값을 반올림 튜플로 추출"""
+    return tuple(round(float(values[i]), 1) for i in TEMP_INDICES if i < len(values))
+
 
 appdata_dir = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'ElecRoomSCADA')
 if not os.path.exists(appdata_dir):
@@ -56,6 +88,7 @@ if not os.path.exists(appdata_dir):
     except Exception:
         pass
 config_path = os.path.join(appdata_dir, 'config.ini')
+
 
 def get_com_ports():
     config = configparser.ConfigParser()
@@ -74,15 +107,18 @@ def get_com_ports():
         
     return port_relay, port_plc
 
+
 COM_PORT_RELAY, COM_PORT_PLC = get_com_ports()
 BAUD_RATE = 19200         
+
 
 class CommSignal(QObject):
     status_changed = pyqtSignal(bool)
     plc_status_update = pyqtSignal(list)
     plc_data_update = pyqtSignal(dict)
-    # plc_initial_sync = pyqtSignal(bool, bool)
     plc_control_sync = pyqtSignal(list)
+    plc_warning_alert = pyqtSignal(str)
+
 
 comm_signal = CommSignal()
 last_db_save_time = 0
@@ -111,7 +147,8 @@ if COM_PORT_RELAY == COM_PORT_PLC:
     client_plc = client_relay
 else:
     client_plc = ModbusSerialClient(port=COM_PORT_PLC, baudrate=BAUD_RATE, timeout=0.4, stopbits=1, bytesize=8, parity='N')
-    
+
+
 def write_plc_bit(address, state):
     if client_plc and client_plc.is_socket_open():
         word = address // 10
@@ -127,25 +164,29 @@ def write_plc_bit(address, state):
             if event_id:
                 db_manager.log_event_end(event_id, "COMMAND")
 
+
 def write_plc_register(address, value):
     if client_plc and client_plc.is_socket_open():
         safe_modbus_call(client_plc.write_register, address=address, value=int(value * 10), slave_id=5)
 
+
 def serial_receive_thread():
     global last_db_save_time, pending_ac_fan_values, pending_tr_fan_values, last_sent_vent_targets
     global tr1_buffer, tr2_buffer, tr3_buffer, last_max_calc_time, is_first_tr_send, is_running
-    global last_plc_heartbeat_val, last_plc_heartbeat_time
-    
-    current_status = None
-    # is_initial_sync_done = False
-    
+    global last_plc_heartbeat_val, last_plc_heartbeat_time, last_hb_send_time
+    global saved_max_tr1, saved_max_tr2, saved_max_tr3
+
+    plc_heartbeat_ok = True
+    prev_hb_ok_logged = None
+
+    last_logged_temps = None
+    same_temp_count = 0
+    temp_stuck_alerted = False
+
     try:
         while is_running:
             current_step = "통신 루프 시작 대기"
             try:
-                relay_connected = client_relay.is_socket_open()
-                plc_connected = client_plc.is_socket_open()
-
                 current_step = "릴레이(계전기) 통신 포트 연결"
                 if not client_relay.is_socket_open():
                     client_relay.connect()
@@ -159,6 +200,7 @@ def serial_receive_thread():
                     continue
                 
                 통신성공_여부 = False
+                plc_reg_ok = False
                 수집데이터 = [0] * len(DATA_LABELS) 
                 
                 if client_relay.is_socket_open():
@@ -210,20 +252,13 @@ def serial_receive_thread():
                         수집데이터[47] = to_32bit(res_tr3.registers, 24) / 1000.0
                 
                 if client_plc.is_socket_open():
-                    global last_hb_send_time
                     now_t = time.time()
                     if now_t - last_hb_send_time >= 2.0:
                         safe_modbus_call(client_plc.write_register, address=6531, value=1, slave_id=5)
                         last_hb_send_time = now_t
 
-                    # ==========================================================
-                    # 🌟 [변경] PLC 제어 영역(M0100 ~ M0117, 주소 160부터 18개 이상) 상시 읽기
-                    # PLC HMI 패널 조작 상태가 파이썬 HMI에 실시간 반영되도록 주기 폴링 수행
-                    # ==========================================================
                     current_step = "PLC 제어 상태 영역(M0100~) 읽기 및 16진수 비트 정제"
-                    # M0100은 10진수 주소 기준으로 계산할 때, Modbus 주소 매핑에 맞춰 넉넉하게 읽은 뒤 필터링합니다.
                     res_control = safe_modbus_call(client_plc.read_coils, address=160, count=32, slave_id=5)
-                    
                     if res_control and not res_control.isError():
                         clean_control_bits = []
                         for i, state in enumerate(res_control.bits[:32]):
@@ -231,8 +266,6 @@ def serial_receive_thread():
                             bit = modbus_addr % 16
                             if bit <= 9:
                                 clean_control_bits.append(state)
-                        
-                        # 정제된 제어 비트 배열을 UI로 전달
                         comm_signal.plc_control_sync.emit(clean_control_bits)
                     
                     if pending_tr_fan_values is not None:
@@ -242,9 +275,8 @@ def serial_receive_thread():
                     
                     current_step = "PLC(국번 5) 상태 비트 읽기 (M0200~M0220)"
                     res_coils = safe_modbus_call(client_plc.read_coils, address=320, count=40, slave_id=5)
-                    
+                    clean_bits = []
                     if res_coils and not res_coils.isError():
-                        clean_bits = []
                         for i, state in enumerate(res_coils.bits[:40]):
                             modbus_addr = 320 + i
                             bit = modbus_addr % 16
@@ -255,23 +287,45 @@ def serial_receive_thread():
                         comm_signal.plc_status_update.emit(clean_bits)
 
                     current_step = "PLC(국번 5) 하트비트(생존) 검사"
-                    if 통신성공_여부 and len(clean_bits) > 25:
+                    if len(clean_bits) > 25:
                         current_hb = clean_bits[25]
                         now_t = time.time()
-                        if current_hb != last_plc_heartbeat_val:
+                        if last_plc_heartbeat_val is None:
                             last_plc_heartbeat_val = current_hb
                             last_plc_heartbeat_time = now_t
-                        
-                        if now_t - last_plc_heartbeat_time > 5.0:
-                            통신성공_여부 = False
-                        
+                            plc_heartbeat_ok = True
+                        elif current_hb != last_plc_heartbeat_val:
+                            last_plc_heartbeat_val = current_hb
+                            last_plc_heartbeat_time = now_t
+                            plc_heartbeat_ok = True
+                        elif (now_t - last_plc_heartbeat_time) > 5.0:
+                            plc_heartbeat_ok = False
+
+                    if plc_heartbeat_ok != prev_hb_ok_logged:
+                        if not plc_heartbeat_ok:
+                            msg = "PLC 하트비트 미변동 - PLC 상태를 점검하세요."
+                            log_worker_warn(msg)
+                            try:
+                                comm_signal.plc_warning_alert.emit(msg)
+                            except RuntimeError:
+                                pass
+                        elif prev_hb_ok_logged is False:
+                            msg = "PLC 하트비트 정상 복귀"
+                            log_worker_warn(msg)
+                            try:
+                                comm_signal.plc_warning_alert.emit(msg)
+                            except RuntimeError:
+                                pass
+                        prev_hb_ok_logged = plc_heartbeat_ok
+
                     current_step = "PLC(국번 5) 센서 워드 읽기 (D0950)"
                     res_plc = safe_modbus_call(client_plc.read_holding_registers, address=950, count=7, slave_id=5)
                     if res_plc and not res_plc.isError():
+                        plc_reg_ok = True
                         통신성공_여부 = True
-                        
-                        수집데이터[0]  = to_int16(res_plc.registers[0]) / 10.0
-                        수집데이터[1]  = to_int16(res_plc.registers[1]) / 10.0
+                                                
+                        수집데이터[0] = to_int16(res_plc.registers[0]) / 10.0
+                        수집데이터[1] = to_int16(res_plc.registers[1]) / 10.0
                         수집데이터[2] = to_int16(res_plc.registers[2]) / 10.0
                         수집데이터[3] = to_int16(res_plc.registers[3]) / 10.0
 
@@ -282,7 +336,6 @@ def serial_receive_thread():
                         current_step = "PLC(국번 5) 스마트 환기 제어 판별 및 쓰기"
                         if vent_settings is not None:
                             out_temp = 수집데이터[1]
-                            
                             if out_temp < 16.0:
                                 target_on = vent_settings['w_on']
                                 target_off = vent_settings['w_off']
@@ -306,31 +359,22 @@ def serial_receive_thread():
                                 safe_modbus_call(client_plc.write_registers, address=906, values=plc_vent_targets, slave_id=5)
                                 last_sent_vent_targets = plc_vent_targets
                         
-                        current_step = "PLC(국번 5) 1분 변압기 최대 온도 연산 및 쓰기 (D0980~D0982)"
+                        current_step = "PLC(국번 5) 변압기 최대 온도 연산 및 쓰기 (D0980~D0982)"
                         now_t = time.time()
-                        global saved_max_tr1, saved_max_tr2, saved_max_tr3
-                        current_tr1 = res_plc.registers[4]
-                        current_tr2 = res_plc.registers[5]
-                        current_tr3 = res_plc.registers[6]
-                        
                         tr1_buffer.append(current_tr1) 
                         tr2_buffer.append(current_tr2)
                         tr3_buffer.append(current_tr3)
 
                         if is_first_tr_send or (now_t - last_max_calc_time >= 120.0):
                             if is_first_tr_send:
-                                # 🌟 프로그램 켜고 처음 진입 시 현재 온도값을 PLC 및 저장 변수에 반영
                                 saved_max_tr1 = current_tr1
                                 saved_max_tr2 = current_tr2
                                 saved_max_tr3 = current_tr3
-                                safe_modbus_call(client_plc.write_registers, address=980, values=[saved_max_tr1, saved_max_tr2, saved_max_tr3], slave_id=5)
                             elif tr1_buffer:
-                                # 120초 주기에 도달했을 때 2분간의 최고값 계산 후 저장 및 전송
                                 saved_max_tr1 = max(tr1_buffer)
                                 saved_max_tr2 = max(tr2_buffer)
                                 saved_max_tr3 = max(tr3_buffer)
-                                safe_modbus_call(client_plc.write_registers, address=980, values=[saved_max_tr1, saved_max_tr2, saved_max_tr3], slave_id=5)
-                                
+                            safe_modbus_call(client_plc.write_registers, address=980, values=[saved_max_tr1, saved_max_tr2, saved_max_tr3], slave_id=5)
                             tr1_buffer.clear(); tr2_buffer.clear(); tr3_buffer.clear()
                             last_max_calc_time = now_t
                             is_first_tr_send = False
@@ -343,12 +387,12 @@ def serial_receive_thread():
                             'indoor_temp': 수집데이터[0],
                             'outdoor_temp': 수집데이터[1],
                             'total_kw': 수집데이터[14],
-                            'Tr1_Temp': current_tr1 / 10.0, # 수집데이터[26],
-                            'Tr2_Temp': current_tr2 / 10.0, # 수집데이터[37],
-                            'Tr3_Temp': current_tr3 / 10.0, # 수집데이터[48],
-                            'Tr1_max_temp': saved_max_tr1/10.0,
-                            'Tr2_max_temp': saved_max_tr2/10.0,
-                            'Tr3_max_temp': saved_max_tr3/10.0,
+                            'Tr1_Temp': current_tr1 / 10.0,
+                            'Tr2_Temp': current_tr2 / 10.0,
+                            'Tr3_Temp': current_tr3 / 10.0,
+                            'Tr1_max_temp': saved_max_tr1 / 10.0,
+                            'Tr2_max_temp': saved_max_tr2 / 10.0,
+                            'Tr3_max_temp': saved_max_tr3 / 10.0,
                             'Tr1_V_R_S': 수집데이터[22],
                             'Tr1_A_R': 수집데이터[16],
                             'Tr1_P_kW': 수집데이터[25],
@@ -362,7 +406,7 @@ def serial_receive_thread():
                         comm_signal.plc_data_update.emit(ui_data_dict)
                     
                     current_step = "PLC(국번 5) 에어컨 컨트롤러 로직 쓰기 (D957,D958)"
-                    if 통신성공_여부:
+                    if plc_reg_ok and plc_heartbeat_ok:
                         ac_manager.check_and_control(
                             indoor_temp=수집데이터[0],      
                             outdoor_temp=수집데이터[1], 
@@ -373,37 +417,55 @@ def serial_receive_thread():
                         safe_modbus_call(client_plc.write_registers, address=957, values=[ac_manager.ac1_cmd, ac_manager.ac2_cmd], slave_id=5)
 
                 try:
-                    if 통신성공_여부:
-                        comm_signal.status_changed.emit(True)
-                    else:
-                        comm_signal.status_changed.emit(False)
+                    comm_signal.status_changed.emit(bool(통신성공_여부))
                 except RuntimeError:
                     pass
                 
                 now_time = time.time()
                 if 통신성공_여부 and (now_time - last_db_save_time >= 59.5):
+                    cur_temps = extract_temp_tuple(수집데이터)
+                    if cur_temps == last_logged_temps:
+                        same_temp_count += 1
+                    else:
+                        same_temp_count = 0
+                        last_logged_temps = cur_temps
+                        if temp_stuck_alerted:
+                            temp_stuck_alerted = False
+                            msg = f"온도 값 변동 재개: {cur_temps}"
+                            log_worker_warn(msg)
+                            try:
+                                comm_signal.plc_warning_alert.emit(msg)
+                            except RuntimeError:
+                                pass
+
+                    if same_temp_count >= TEMP_STUCK_THRESHOLD and not temp_stuck_alerted:
+                        temp_stuck_alerted = True
+                        msg = (
+                            f"온도 7개 항목 {same_temp_count + 1}회 연속 동일({cur_temps}) "
+                            f"- PLC 온도 갱신 상태를 확인하세요."
+                        )
+                        log_worker_warn(msg)
+                        try:
+                            comm_signal.plc_warning_alert.emit(msg)
+                        except RuntimeError:
+                            pass
+
+                    # 온도 고정 여부와 무관하게 전기 계측 포함 전체 raw_data는 계속 로깅
                     insert_raw_data(수집데이터)
                     last_db_save_time = now_time
 
                 time.sleep(0.1)
 
             except Exception as e:
-                # print(f"❌ [에러 발생 구간: {current_step}] -> 상세 내용: {e}")
+                log_worker_warn(f"통신 루프 예외 [{current_step}]: {e}")
                 if client_relay: client_relay.close()
                 if client_plc: client_plc.close()
-
                 comm_signal.status_changed.emit(False)
-                current_status = False
-
                 time.sleep(1)
     finally:
         if client_relay: client_relay.close()
         if client_plc: client_plc.close()
 
-def to_int16(val):
-  """16비트 unsigned 정수를 부호 있는 signed int16(-32768 ~ 32767)으로 변환"""
-  val = int(val) & 0xFFFF
-  return val - 0x10000 if val >= 0x8000 else val
 
 def insert_raw_data(values):
     if len(values) < len(DATA_LABELS): return
@@ -420,4 +482,4 @@ def insert_raw_data(values):
         c.execute(f"INSERT INTO raw_data (log_date, log_time, {col_names}) VALUES (%s, %s, {placeholders})", [l_date, l_time] + adjusted_values)
         conn.commit(); conn.close()
     except Exception as e:
-        pass
+        print(f"DB 저장 오류: {e}", flush=True)

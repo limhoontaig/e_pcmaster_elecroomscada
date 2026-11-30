@@ -83,6 +83,16 @@ class SCADAWindow(QMainWindow):
         """)
         title_layout.addWidget(self.lbl_rs485_status)
         
+        # initUI() 내 title_layout(상단 타이틀 바) 중앙/우측 사이에 경고 라벨 추가 예시
+        self.lbl_plc_warning = QLabel("")
+        self.lbl_plc_warning.setAlignment(Qt.AlignCenter)
+        self.lbl_plc_warning.setVisible(False)
+        self.lbl_plc_warning.setStyleSheet("""
+            background-color: #e74c3c; color: yellow; font-weight: bold;
+            padding: 6px 12px; border-radius: 5px; font-size: 13px;
+        """)
+        title_layout.addWidget(self.lbl_plc_warning)
+        
         title_layout.addStretch() # 좌우 균형을 위한 스프링
 
         # [중앙] 메인 타이틀
@@ -295,6 +305,7 @@ class SCADAWindow(QMainWindow):
         self.stack.addWidget(self.page_report)
 
         pcmaster_worker.comm_signal.plc_status_update.connect(self.hmi_dashboard.update_plc_status)
+        pcmaster_worker.comm_signal.plc_warning_alert.connect(self.on_plc_warning_alert)
         # ==================== 3. 이벤트 시그널 연결 ====================
         self.btn_show_hmi.clicked.connect(lambda: self.stack.setCurrentIndex(0))
         self.btn_show_table.clicked.connect(lambda: self.stack.setCurrentIndex(1))
@@ -645,3 +656,26 @@ class SCADAWindow(QMainWindow):
         else:
             self.lbl_rs485_status.setText("🔴 통신 단절")
             self.lbl_rs485_status.setStyleSheet("background-color: #c0392b; color: yellow; font-weight: bold; padding: 6px 12px; border-radius: 4px; font-size: 14px;")
+
+    def on_plc_warning_alert(self, msg: str):
+        """PLC 하트비트 이상 또는 동일 온도 연속 발생 경고를 화면에 표시합니다."""
+        is_recovered = "정상 복귀" in msg or "변동 재개" in msg
+
+        if is_recovered:
+            self.lbl_plc_warning.setText(f"✅ {msg}")
+            self.lbl_plc_warning.setStyleSheet("""
+                    background-color: #27ae60; color: white; font-weight: bold;
+                    padding: 6px 12px; border-radius: 5px; font-size: 13px;
+                """)
+            self.lbl_plc_warning.setVisible(True)
+            QTimer.singleShot(8000, lambda: self.lbl_plc_warning.setVisible(False))
+        else:
+            self.lbl_plc_warning.setText(f"⚠️ {msg}")
+            self.lbl_plc_warning.setStyleSheet("""
+                    background-color: #c0392b; color: yellow; font-weight: bold;
+                    padding: 6px 12px; border-radius: 5px; font-size: 13px;
+                """)
+            self.lbl_plc_warning.setVisible(True)
+
+        self.statusBar().showMessage(msg, 10000)
+        self.load_alarm_data()
