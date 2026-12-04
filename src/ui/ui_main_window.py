@@ -5,6 +5,7 @@ import sqlite3
 import configparser
 from datetime import datetime
 
+from PyQt5 import QtGui
 from PyQt5.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, 
                              QLabel, QDateEdit, QPushButton, QStackedWidget, QSplitter, 
                              QTableWidget, QTableWidgetItem, QMessageBox, QFileDialog, 
@@ -342,7 +343,8 @@ class SCADAWindow(QMainWindow):
                     
                     # 3번째 열(분류)에 따른 색상 하이라이트 적용
                     if c_idx == 2: 
-                        if val == 'ALARM': item.setForeground(Qt.darkYellow)
+                        if val == 'WARN': item.setForeground(QtGui.QColor("#d35400"))
+                        elif val == 'ALARM': item.setForeground(Qt.darkYellow)
                         elif val == 'TRIP': item.setForeground(Qt.red)
                         elif val == 'OPERATION': item.setForeground(Qt.darkGreen)
                         
