@@ -27,7 +27,7 @@ COMMAND_MAP = {
 }
 
 # 온도 7개 항목 연속 동일 감지 기준 횟수(약 1분 간격 저장 기준 10회 = 약 10분)
-TEMP_STUCK_THRESHOLD = 10
+TEMP_STUCK_THRESHOLD = 20
 TEMP_INDICES = [0, 1, 2, 3, 26, 37, 48]
 
 
